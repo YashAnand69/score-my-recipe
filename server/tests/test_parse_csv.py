@@ -170,6 +170,48 @@ def test_parse_csv_detects_header_columns_and_assembles_rows(mock_taxonomies):
     ingredient = body["ingredients"][0]
     assert ingredient["origins"] == {"id": "en:france", "label": "France", "isInTaxonomy": True}
     assert ingredient["labels"] == [{"id": "en:organic", "label": "organic", "isInTaxonomy": True}]
+    # the user's wording and the environment match are separate fields
+    assert ingredient["name"] == "apple"
+    assert ingredient["codified_ingredient"] == {
+        "id": "en:apple",
+        "label": "apple",
+        "isInTaxonomy": True,
+    }
+
+
+def test_parse_csv_name_is_the_ingredient_cell(mock_taxonomies):
+    """The name is the table's ingredient cell verbatim, not OFF's text.
+
+    A spreadsheet has an explicit ingredient column, so its cell is the user's
+    wording and wins over whatever OFF detected for the assembled line.
+    """
+    text = "Ingredient\tQuantity\nMy Grandmas Apples\t150"
+    with patch("api.recipes.off.parse_text", new_callable=AsyncMock) as mock_parse:
+        mock_parse.return_value = [off_ingredient("en:apple", "apples", "150 g", 150.0)]
+
+        response = post_csv(text)
+
+    assert response.status_code == 200
+    ingredient = response.json()["ingredients"][0]
+    assert ingredient["name"] == "My Grandmas Apples"
+    # the match is still OFF's taxonomy resolution, independent from the name
+    assert ingredient["codified_ingredient"]["id"] == "en:apple"
+
+
+def test_parse_csv_name_uses_the_cell_even_when_off_returns_nothing(mock_taxonomies):
+    """An unmatched ingredient keeps the cell as its name and has no match."""
+    text = "Ingredient\tQuantity\nsecret sauce\t150"
+    with patch("api.recipes.off.parse_text", new_callable=AsyncMock) as mock_parse:
+        mock_parse.return_value = [
+            off_ingredient("en:secret-sauce", "secret sauce", "150 g", 150.0)
+        ]
+
+        response = post_csv(text)
+
+    assert response.status_code == 200
+    ingredient = response.json()["ingredients"][0]
+    assert ingredient["name"] == "secret sauce"
+    assert ingredient["codified_ingredient"] is None
 
 
 def test_parse_csv_accepts_decimal_comma_in_french(mock_taxonomies):
@@ -468,3 +510,73 @@ def test_merge_labels_dedupes_free_text_against_a_taxonomy_label():
 def test_split_quantity_cell(cell, lang, expected):
     """Numeric parsing follows the request locale, falling back to English."""
     assert csv_parse.split_quantity_cell(cell, lang) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Commas, periods, semicolons, hyphens and minus signs split OFF lines:
+        # replace them with a single space.
+        ("apple, sugar", "apple sugar"),
+        ("pesto, homemade", "pesto homemade"),
+        ("salt; pepper", "salt pepper"),
+        ("semi-skimmed milk", "semi skimmed milk"),
+        ("x−y", "x y"),
+        # A run of separators must not leave an empty token.
+        ("a..b", "a b"),
+        ("a - b", "a b"),
+        ("a\r\nb", "a b"),
+        # A decimal comma or period between two digits is kept.
+        ("vin à 12,5°", "vin à 12,5°"),
+        ("1,000 g", "1,000 g"),
+        # A cell made only of separators purges to nothing.
+        ("...", ""),
+        ("- - -", ""),
+        # Already clean text is returned unchanged.
+        ("apple", "apple"),
+    ],
+)
+def test_purge_separators(text, expected):
+    """Ingredient separators are replaced by spaces, decimals are preserved."""
+    assert csv_parse.purge_separators(text) == expected
+
+
+def test_parse_csv_purges_separators_before_off(mock_taxonomies):
+    """A comma inside the ingredient cell must not reach OFF as a separator.
+
+    The displayed name keeps the user's wording; only the assembled line sent
+    to OFF is purged, so OFF still returns one ingredient for the one row.
+    """
+    text = "Ingredient\tQuantity\napple, sugar\t150"
+    with patch("api.recipes.off.parse_text", new_callable=AsyncMock) as mock_parse:
+        mock_parse.return_value = [off_ingredient("en:apple", "apple sugar", "150 g", 150.0)]
+
+        response = post_csv(text)
+
+    assert response.status_code == 200
+    mock_parse.assert_awaited_once_with("apple sugar (150 g)", "en")
+    assert response.json()["ingredients"][0]["name"] == "apple, sugar"
+
+
+def test_parse_csv_keeps_decimal_comma_in_ingredient_cell(mock_taxonomies):
+    """A decimal comma inside the ingredient cell is not treated as a separator."""
+    text = "Ingredient\tQuantity\nvin à 12,5°\t150"
+    with patch("api.recipes.off.parse_text", new_callable=AsyncMock) as mock_parse:
+        mock_parse.return_value = [off_ingredient("en:wine", "vin", "150 g", 150.0)]
+
+        response = post_csv(text)
+
+    assert response.status_code == 200
+    mock_parse.assert_awaited_once_with("vin à 12,5° (150 g)", "en")
+
+
+def test_parse_csv_cell_made_only_of_separators_is_missing_ingredient(mock_taxonomies):
+    """A cell that purges to nothing is reported as a row missing an ingredient."""
+    text = "Ingredient\tQuantity\n...\t150"
+    with patch("api.recipes.off.parse_text", new_callable=AsyncMock) as mock_parse:
+
+        response = post_csv(text)
+
+    # Nothing usable remains, so the request fails before calling OFF.
+    assert response.status_code == 422
+    mock_parse.assert_not_awaited()
